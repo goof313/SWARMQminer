@@ -53,15 +53,21 @@ fn main() {
         arches.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", sm_")
     );
 
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    let obj = if windows {
+        format!("{}/swarmq.obj", out)
+    } else {
+        format!("{}/swarmq.o", out)
+    };
+
     let mut cmd = std::process::Command::new(&nvcc);
-    cmd.arg("-O3")
-        .arg("-std=c++14")
-        .arg("--compiler-options")
-        .arg("-fPIC")
-        .arg("-c")
-        .arg("cuda/swarmq.cu")
-        .arg("-o")
-        .arg(format!("{}/swarmq.o", out));
+    cmd.arg("-O3").arg("-std=c++14");
+    if !windows {
+        // Position-independent code is a Unix concern; MSVC objects are
+        // relocatable already and nvcc rejects the flag there.
+        cmd.arg("--compiler-options").arg("-fPIC");
+    }
+    cmd.arg("-c").arg("cuda/swarmq.cu").arg("-o").arg(&obj);
     for a in &arches {
         cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
     }
@@ -73,10 +79,20 @@ fn main() {
         panic!("nvcc failed to compile cuda/swarmq.cu");
     }
 
+    if windows {
+        // No archiver needed: hand the object straight to the linker.
+        println!("cargo:rustc-link-arg={obj}");
+        if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
+            println!("cargo:rustc-link-search=native={cuda_path}/lib/x64");
+        }
+        println!("cargo:rustc-link-lib=dylib=cudart");
+        return;
+    }
+
     let ar = std::process::Command::new("ar")
         .arg("crus")
         .arg(format!("{}/libswarmq.a", out))
-        .arg(format!("{}/swarmq.o", out))
+        .arg(&obj)
         .status()
         .expect("ar");
     assert!(ar.success(), "ar failed");

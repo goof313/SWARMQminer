@@ -79,8 +79,35 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: windows, path: "*.zip" }
 
+  windows-cuda:
+    # A Windows CUDA binary cannot be cross-compiled from Linux: nvcc only
+    # emits objects for the host it runs on. Allowed to fail without holding
+    # up the release.
+    continue-on-error: true
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CUDA toolkit
+        uses: Jimver/cuda-toolkit@v0.2.19
+        with:
+          cuda: '12.6.0'
+          method: 'network'
+          sub-packages: '["nvcc", "cudart"]'
+      - name: Build with CUDA
+        shell: bash
+        run: SWQ_CUDA_ARCH=75,86,89 cargo build --release --features cuda
+      - name: Package
+        shell: bash
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          mkdir stage
+          cp target/release/swarmqminer.exe stage/
+          7z a "swarmqminer-${VER}-gpu-windows-x86_64.zip" ./stage/*
+      - uses: actions/upload-artifact@v4
+        with: { name: windows-cuda, path: "*.zip" }
+
   publish:
-    needs: [linux, linux-cuda, windows]
+    needs: [linux, linux-cuda, windows, windows-cuda]
     if: always() && needs.linux.result == 'success' && needs.windows.result == 'success'
     runs-on: ubuntu-latest
     permissions: { contents: write }
