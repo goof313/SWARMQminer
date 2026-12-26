@@ -62,6 +62,13 @@ Building for other architectures:
 SWQ_CUDA_ARCH=75,86,89 cargo build --release --features cuda
 ```
 
+The default list covers Turing (`75` — CMP 40HX, RTX 20-series), Ampere
+(`86` — CMP 30HX, RTX 30-series, A400) and Ada (`89` — RTX 40-series). The build
+reads your toolkit version and silently drops any architecture it cannot
+compile, so an older CUDA still produces a working binary for the cards it does
+support. Note that CUDA 13 removed Maxwell, Pascal and Volta: on that toolkit
+the floor is sm_75. Release packages are built with CUDA 13.
+
 ## Dev fee
 
 None. `DEV_FEE_PERCENT` in `src/main.rs` is 0.

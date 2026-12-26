@@ -16,6 +16,11 @@ fn main() {
     // 11.5, which has no sm_89, and HiveOS images are often older still.
     let (major, minor) = nvcc_version(&nvcc).unwrap_or((99, 99));
     let supported = |a: u32| -> bool {
+        // CUDA 13 removed offline compilation for everything below Turing:
+        // Maxwell, Pascal and Volta are gone. Turing and up are retained.
+        if major >= 13 && a < 75 {
+            return false;
+        }
         let need = match a {
             90.. => (12, 0),
             89 => (11, 8),
