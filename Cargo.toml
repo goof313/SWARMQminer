@@ -1,0 +1,25 @@
+[package]
+name = "swq-miner"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "swarmqminer"
+path = "src/main.rs"
+
+[dependencies]
+# Consensus comes from the protocol repository: the miner and the node must
+# agree bit for bit on what a valid proof is.
+swq-core = { git = "https://github.com/goof313/SWARMQuantum", branch = "main" }
+blake3 = "1"
+serde_json = "1"
+hex = "0.4"
+
+[features]
+default = []
+cuda = []
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

@@ -1,0 +1,507 @@
+//! SWARMQminer - the SWARMQuantum miner.
+//!
+//! Mining is a search over nonces. Each nonce seeds one full swarm training run;
+//! the run's trajectory commitment feeds the lottery hash. There is no way to
+//! sample the lottery without paying for the training, which is the point.
+
+mod pool;
+mod rpcclient;
+#[cfg(feature = "cuda")]
+mod gpu;
+
+use rpcclient::RpcClient;
+use serde_json::json;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use swq_core::*;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Share of mining time donated to the developer address.
+/// Set DEV_FEE_PERCENT to 0.0 to disable. DEV_ADDRESS must be set for any
+/// non-zero fee; with an empty address the fee is skipped entirely.
+const DEV_FEE_PERCENT: f64 = 0.0;
+const DEV_ADDRESS: &str = "";
+
+fn banner(threads: usize, gpu: bool, node: &str, addr: &str, pool_addr: &Option<String>) {
+    println!();
+    println!("  ███████╗██╗    ██╗ █████╗ ██████╗ ███╗   ███╗ ██████╗ ");
+    println!("  ██╔════╝██║    ██║██╔══██╗██╔══██╗████╗ ████║██╔═══██╗");
+    println!("  ███████╗██║ █╗ ██║███████║██████╔╝██╔████╔██║██║   ██║");
+    println!("  ╚════██║██║███╗██║██╔══██║██╔══██╗██║╚██╔╝██║██║▄▄ ██║");
+    println!("  ███████║╚███╔███╔╝██║  ██║██║  ██║██║ ╚═╝ ██║╚██████╔╝");
+    println!("  ╚══════╝ ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝     ╚═╝ ╚══▀▀═╝ ");
+    println!("  SWARMQminer v{}   Swarm Proof-of-Training", VERSION);
+    println!("  ---------------------------------------------------------");
+    println!("  swarm        {} nanos x {} steps, {} spins, Q{} fixed point",
+        NANOS, STEPS, N_SPINS, Q);
+    println!("  energy gate  {}", ENERGY_GATE);
+    println!("  device       {}", if gpu { "CUDA GPU" } else { "CPU" });
+    println!("  threads      {}", threads);
+    match &pool_addr {
+        Some(p) => println!("  pool         {}", p),
+        None => println!("  node         {}", node),
+    }
+    println!("  address      {}", addr);
+    if DEV_FEE_PERCENT > 0.0 && !DEV_ADDRESS.is_empty() {
+        println!("  dev fee      {}%", DEV_FEE_PERCENT);
+    } else {
+        println!("  dev fee      none");
+    }
+    println!();
+}
+
+struct Job {
+    template_id: u64,
+    height: u64,
+    seed: [u8; 32],
+    /// What a worker must beat: the block target when solo, the share target
+    /// when pooled.
+    target: [u8; 32],
+    ham: Arc<Hamiltonian>,
+    /// Set when mining to a pool; workers submit here instead of to a node.
+    pool: Option<Arc<pool::PoolConn>>,
+    job_id: u64,
+}
+
+fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+    let v = hex::decode(s).ok()?;
+    if v.len() != 32 {
+        return None;
+    }
+    let mut o = [0u8; 32];
+    o.copy_from_slice(&v);
+    Some(o)
+}
+
+/// Verify the implementation reproduces itself exactly and that verification
+/// accepts a genuine proof while rejecting tampered ones.
+fn selftest() -> bool {
+    println!("SWARMQminer self-test");
+    let mut ok = true;
+
+    // Determinism: the same nonce must always give the same result.
+    let seed = [42u8; 32];
+    let ham = Hamiltonian::from_seed(&seed);
+    let a = run_attempt(&ham, &seed, 12345);
+    let b = run_attempt(&ham, &seed, 12345);
+    let det = a == b;
+    println!("  determinism (same nonce twice)      {}", if det { "pass" } else { "FAIL" });
+    ok &= det;
+
+    // Distinctness: different nonces must diverge.
+    let c = run_attempt(&ham, &seed, 12346);
+    let distinct = c.traj_root != a.traj_root;
+    println!("  nonce sensitivity                   {}", if distinct { "pass" } else { "FAIL" });
+    ok &= distinct;
+
+    // The training must beat random guessing by a wide margin.
+    let mut rnd = Rng::new(99);
+    let mut rsum: i64 = 0;
+    for _ in 0..500 {
+        rsum += ham.energy(rnd.next_u64());
+    }
+    let rmean = rsum / 500;
+    let beats = a.energy < rmean * 10;
+    println!("  trained {} vs random mean {:<8}  {}", a.energy, rmean,
+        if beats { "pass" } else { "FAIL" });
+    ok &= beats;
+
+    // Verification must accept a true proof.
+    let easy = [0xFFu8; 32];
+    let accept = verify_pow(&ham, &seed, 12345, a.solution, &a.traj_root, &easy);
+    println!("  verifier accepts valid proof        {}", if accept { "pass" } else { "FAIL" });
+    ok &= accept;
+
+    // Verification must reject a tampered solution and a tampered trajectory.
+    let reject_sol = !verify_pow(&ham, &seed, 12345, a.solution ^ 1, &a.traj_root, &easy);
+    let mut bad_traj = a.traj_root;
+    bad_traj[0] ^= 0xFF;
+    let reject_traj = !verify_pow(&ham, &seed, 12345, a.solution, &bad_traj, &easy);
+    println!("  verifier rejects tampered solution  {}", if reject_sol { "pass" } else { "FAIL" });
+    println!("  verifier rejects tampered trail     {}", if reject_traj { "pass" } else { "FAIL" });
+    ok &= reject_sol && reject_traj;
+
+    // Degenerate weights must not pass the energy gate: this is the attack the
+    // original weight-norm design was open to.
+    let zero_cfg: u64 = 0;
+    let gate_blocks_zero = ham.energy(zero_cfg) > ENERGY_GATE;
+    println!("  energy gate blocks null config      {}", if gate_blocks_zero { "pass" } else { "FAIL" });
+    ok &= gate_blocks_zero;
+
+    #[cfg(feature = "cuda")]
+    {
+        println!();
+        ok &= gpu::selftest_gpu(&ham, &seed);
+    }
+
+    println!();
+    println!("self-test {}", if ok { "PASSED" } else { "FAILED" });
+    ok
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut node = "127.0.0.1:19777".to_string();
+    let mut address = String::new();
+    let mut threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1);
+    let mut use_gpu = false;
+    let mut threads_explicit = false;
+    let mut pool_addr: Option<String> = None;
+    let mut gpu_device = 0i32;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--node" => { i += 1; node = args[i].replace("http://", "").trim_end_matches('/').to_string(); }
+            "--address" | "--wallet" => { i += 1; address = args[i].clone(); }
+            "--threads" | "-t" => { i += 1; threads = args[i].parse().unwrap_or(threads); threads_explicit = true; }
+            "--pool" => { i += 1; pool_addr = Some(args[i].replace("stratum+tcp://", "").trim_end_matches('/').to_string()); }
+            "--gpu" => { use_gpu = true; }
+            "--device" => { i += 1; gpu_device = args[i].parse().unwrap_or(0); }
+            "--selftest" => { std::process::exit(if selftest() { 0 } else { 1 }); }
+            "--version" | "-v" => { println!("swarmqminer {}", VERSION); return; }
+            "--help" | "-h" => {
+                println!("swarmqminer --address sqt1... [--node HOST:PORT | --pool HOST:PORT]");
+                println!("            [--threads N] [--gpu] [--device N] [--selftest]");
+                return;
+            }
+            other => { eprintln!("unknown argument: {}", other); return; }
+        }
+        i += 1;
+    }
+
+    if address.is_empty() {
+        eprintln!("error: --address is required (your sqt1... payout address)");
+        eprintln!("run 'swarmqwallet-cli new' to create one, or 'swarmqminer --help'");
+        std::process::exit(1);
+    }
+
+    banner(if use_gpu && !threads_explicit { 0 } else { threads }, use_gpu, &node, &address, &pool_addr);
+
+    #[cfg(feature = "cuda")]
+    if use_gpu {
+        match gpu::init(gpu_device) {
+            Ok(blocks) => {
+                println!("  gpu          {} ({} swarms in flight)",
+                    gpu::device_name(gpu_device), blocks);
+                // A GPU that does not reproduce the reference would have every
+                // block it finds rejected, so refuse to mine on it at all.
+                let probe_seed = [7u8; 32];
+                let probe_ham = Hamiltonian::from_seed(&probe_seed);
+                if !gpu::selftest_gpu(&probe_ham, &probe_seed) {
+                    eprintln!();
+                    eprintln!("GPU output does not match the reference implementation.");
+                    eprintln!("Refusing to mine: every block found would be rejected.");
+                    std::process::exit(1);
+                }
+                println!();
+            }
+            Err(e) => {
+                eprintln!("GPU init failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    if use_gpu {
+        eprintln!("this build has no CUDA support; rebuild with --features cuda");
+        std::process::exit(1);
+    }
+    let _ = gpu_device;
+
+    let rpc = RpcClient::new(&node);
+    let job: Arc<Mutex<Option<Arc<Job>>>> = Arc::new(Mutex::new(None));
+    let attempts = Arc::new(AtomicU64::new(0));
+    let found = Arc::new(AtomicBool::new(false));
+    let accepted = Arc::new(AtomicU64::new(0));
+    let rejected = Arc::new(AtomicU64::new(0));
+
+    // CPU worker threads. With --gpu and no explicit --threads, the CPU stays
+    // free for the node and the device does the work.
+    let cpu_threads = if use_gpu && !threads_explicit { 0 } else { threads };
+    for t in 0..cpu_threads {
+        let job = Arc::clone(&job);
+        let attempts = Arc::clone(&attempts);
+        let found = Arc::clone(&found);
+        let accepted = Arc::clone(&accepted);
+        let rejected = Arc::clone(&rejected);
+        let node = node.clone();
+        std::thread::spawn(move || {
+            let rpc = RpcClient::new(&node);
+            let mut nonce: u64 = (t as u64) << 40;
+            let mut current_id = 0u64;
+            loop {
+                let j = { job.lock().unwrap().clone() };
+                let Some(j) = j else {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
+                if j.template_id != current_id {
+                    current_id = j.template_id;
+                    nonce = ((t as u64) << 40) | (Instant::now().elapsed().as_nanos() as u64 & 0xFFFF);
+                    found.store(false, Ordering::Relaxed);
+                }
+                // Batch so the job pointer is not re-read for every attempt.
+                for _ in 0..64 {
+                    nonce = nonce.wrapping_add(1);
+                    let a = run_attempt(&j.ham, &j.seed, nonce);
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    if a.energy > ENERGY_GATE {
+                        continue;
+                    }
+                    let ph = pow_hash(&a.traj_root, a.solution, nonce);
+                    if hash_meets_target(&ph, &j.target) {
+                        if found.swap(true, Ordering::SeqCst) {
+                            break;
+                        }
+                        if let Some(pc) = &j.pool {
+                            pc.submit(j.job_id, nonce, a.solution, &a.traj_root);
+                            found.store(false, Ordering::Relaxed);
+                            break;
+                        }
+                        println!(
+                            "[found] height {} nonce {} energy {}",
+                            j.height, nonce, a.energy
+                        );
+                        let res = rpc.call(
+                            "submitblock",
+                            json!({
+                                "template_id": j.template_id,
+                                "nonce": nonce,
+                                "solution": a.solution,
+                                "traj_root": hex::encode(a.traj_root),
+                            }),
+                        );
+                        match res {
+                            Ok(v) => {
+                                accepted.fetch_add(1, Ordering::Relaxed);
+                                println!(
+                                    "[block] ACCEPTED height {}  {}",
+                                    v.get("height").and_then(|x| x.as_u64()).unwrap_or(0),
+                                    v.get("hash").and_then(|x| x.as_str()).unwrap_or("")
+                                );
+                            }
+                            Err(e) => {
+                                rejected.fetch_add(1, Ordering::Relaxed);
+                                println!("[block] rejected: {}", e);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+
+    // GPU driver: one thread feeds the device large nonce ranges.
+    #[cfg(feature = "cuda")]
+    if use_gpu {
+        let job = Arc::clone(&job);
+        let attempts = Arc::clone(&attempts);
+        let accepted = Arc::clone(&accepted);
+        let rejected = Arc::clone(&rejected);
+        let node = node.clone();
+        std::thread::spawn(move || {
+            let rpc = RpcClient::new(&node);
+            let mut per_block: u64 = 32;
+            let mut nonce_cursor: u64 = 0x4000_0000_0000;
+            let mut current_id = 0u64;
+            loop {
+                let j = { job.lock().unwrap().clone() };
+                let Some(j) = j else {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
+                if j.template_id != current_id {
+                    current_id = j.template_id;
+                    nonce_cursor = nonce_cursor.wrapping_add(0x1_0000_0000);
+                }
+
+                let t0 = Instant::now();
+                let res = gpu::search(&j.ham, &j.seed, nonce_cursor, per_block, &j.target);
+                let elapsed = t0.elapsed().as_secs_f64();
+
+                match res {
+                    Ok((hit, done)) => {
+                        attempts.fetch_add(done, Ordering::Relaxed);
+                        nonce_cursor = nonce_cursor
+                            .wrapping_add(done.max(1));
+
+                        // Keep each launch near a second so new jobs are picked up
+                        // promptly without starving the device.
+                        if elapsed < 0.5 {
+                            per_block = (per_block * 2).min(1 << 20);
+                        } else if elapsed > 2.0 && per_block > 1 {
+                            per_block /= 2;
+                        }
+
+                        if let Some(hit) = hit {
+                            // Re-derive on the CPU before submitting, so a device
+                            // fault can never put a bad block on the network.
+                            let check = run_attempt(&j.ham, &j.seed, hit.nonce);
+                            if check.solution != hit.solution || check.traj_root != hit.traj_root {
+                                println!("[gpu]   device produced a mismatched proof, discarding");
+                                continue;
+                            }
+                            println!("[found] height {} nonce {} energy {} (gpu)",
+                                j.height, hit.nonce, check.energy);
+                            match rpc.call("submitblock", json!({
+                                "template_id": j.template_id,
+                                "nonce": hit.nonce,
+                                "solution": hit.solution,
+                                "traj_root": hex::encode(hit.traj_root),
+                            })) {
+                                Ok(v) => {
+                                    accepted.fetch_add(1, Ordering::Relaxed);
+                                    println!("[block] ACCEPTED height {}  {}",
+                                        v.get("height").and_then(|x| x.as_u64()).unwrap_or(0),
+                                        v.get("hash").and_then(|x| x.as_str()).unwrap_or(""));
+                                }
+                                Err(e) => {
+                                    rejected.fetch_add(1, Ordering::Relaxed);
+                                    println!("[block] rejected: {}", e);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[gpu]   {}", e);
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                }
+            }
+        });
+    }
+
+    // Pool mode: jobs arrive pushed over the socket, so there is no polling.
+    if let Some(paddr) = pool_addr.clone() {
+        let job2 = Arc::clone(&job);
+        let found2 = Arc::clone(&found);
+        let accepted2 = Arc::clone(&accepted);
+        let rejected2 = Arc::clone(&rejected);
+        let conn_slot: Arc<Mutex<Option<Arc<pool::PoolConn>>>> = Arc::new(Mutex::new(None));
+        let slot2 = Arc::clone(&conn_slot);
+
+        let conn = pool::PoolConn::connect(
+            &paddr,
+            &address,
+            move |pj| {
+                let ham = Arc::new(Hamiltonian::from_seed(&pj.seed));
+                let pc = slot2.lock().unwrap().clone();
+                *job2.lock().unwrap() = Some(Arc::new(Job {
+                    template_id: 0,
+                    height: pj.height,
+                    seed: pj.seed,
+                    target: pj.share_target,
+                    ham,
+                    pool: pc,
+                    job_id: pj.job_id,
+                }));
+                found2.store(false, Ordering::Relaxed);
+                println!("[job]   height {}  share target {}", pj.height, &hex::encode(pj.share_target)[..16]);
+            },
+            move |ok, block, reason| {
+                if ok {
+                    accepted2.fetch_add(1, Ordering::Relaxed);
+                    if block {
+                        println!("[share] accepted - and it won the block");
+                    }
+                } else {
+                    rejected2.fetch_add(1, Ordering::Relaxed);
+                    println!("[share] rejected: {}", reason);
+                }
+            },
+        );
+
+        match conn {
+            Ok(c) => {
+                *conn_slot.lock().unwrap() = Some(Arc::clone(&c));
+                println!("[pool]  connected to {}", paddr);
+            }
+            Err(e) => {
+                eprintln!("cannot reach pool {}: {}", paddr, e);
+                std::process::exit(1);
+            }
+        }
+
+        let mut last = Instant::now();
+        let mut last_attempts = 0u64;
+        loop {
+            std::thread::sleep(Duration::from_secs(15));
+            let total = attempts.load(Ordering::Relaxed);
+            let delta = total - last_attempts;
+            println!(
+                "[stat]  {:.1} attempts/s   shares {} accepted, {} rejected",
+                delta as f64 / last.elapsed().as_secs_f64(),
+                accepted.load(Ordering::Relaxed),
+                rejected.load(Ordering::Relaxed)
+            );
+            last_attempts = total;
+            last = Instant::now();
+        }
+    }
+
+    // Solo mode: poll the node for templates.
+    let mut last_report = Instant::now();
+    let mut last_attempts = 0u64;
+    let mut last_height = u64::MAX;
+    loop {
+        match rpc.call("getblocktemplate", json!({ "address": address })) {
+            Ok(v) => {
+                let tid = v.get("template_id").and_then(|x| x.as_u64()).unwrap_or(0);
+                let height = v.get("height").and_then(|x| x.as_u64()).unwrap_or(0);
+                let seed = v.get("seed").and_then(|x| x.as_str()).and_then(parse_hex32);
+                let target = v.get("target").and_then(|x| x.as_str()).and_then(parse_hex32);
+                if let (Some(seed), Some(target)) = (seed, target) {
+                    let need_new = {
+                        let cur = job.lock().unwrap();
+                        match cur.as_ref() {
+                            None => true,
+                            Some(j) => j.height != height,
+                        }
+                    };
+                    if need_new {
+                        let ham = Arc::new(Hamiltonian::from_seed(&seed));
+                        *job.lock().unwrap() = Some(Arc::new(Job {
+                            template_id: tid,
+                            height,
+                            seed,
+                            target,
+                            ham,
+                            pool: None,
+                            job_id: 0,
+                        }));
+                        if height != last_height {
+                            println!("[job]   height {}  target {}", height, &hex::encode(target)[..16]);
+                            last_height = height;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[node]  {}", e);
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+
+        std::thread::sleep(Duration::from_secs(5));
+
+        if last_report.elapsed() >= Duration::from_secs(15) {
+            let total = attempts.load(Ordering::Relaxed);
+            let delta = total - last_attempts;
+            let rate = delta as f64 / last_report.elapsed().as_secs_f64();
+            println!(
+                "[stat]  {:.1} attempts/s   total {}   accepted {}   rejected {}",
+                rate,
+                total,
+                accepted.load(Ordering::Relaxed),
+                rejected.load(Ordering::Relaxed)
+            );
+            last_attempts = total;
+            last_report = Instant::now();
+        }
+    }
+}
