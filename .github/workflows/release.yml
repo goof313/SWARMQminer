@@ -1,0 +1,79 @@
+name: release
+
+# Builds the downloadable miner packages. Push a tag like v0.1.1 to make a release.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+      - name: Build (static, CPU)
+        run: cargo build --release --target x86_64-unknown-linux-musl
+      - name: Package
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          mkdir -p stage/swarmqminer
+          cp target/x86_64-unknown-linux-musl/release/swarmqminer stage/swarmqminer/
+          cp hiveos/h-*.sh hiveos/h-manifest.conf stage/swarmqminer/
+          chmod +x stage/swarmqminer/*
+          tar -czf "swarmqminer-${VER}-hiveos.tar.gz" -C stage swarmqminer
+          tar -czf "swarmqminer-${VER}-linux-x86_64.tar.gz" -C stage/swarmqminer swarmqminer
+      - uses: actions/upload-artifact@v4
+        with: { name: linux, path: "*.tar.gz" }
+
+  linux-cuda:
+    # Built on an older base so the binary runs on HiveOS and similar rigs.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CUDA toolkit
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nvidia-cuda-toolkit
+      - name: Build with CUDA
+        run: SWQ_CUDA_ARCH=75,86,89 cargo build --release --features cuda
+      - name: Package
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          mkdir -p stage/swarmqminer
+          cp target/release/swarmqminer stage/swarmqminer/
+          cp hiveos/h-*.sh hiveos/h-manifest.conf stage/swarmqminer/
+          chmod +x stage/swarmqminer/*
+          tar -czf "swarmqminer-${VER}-hiveos-cuda.tar.gz" -C stage swarmqminer
+      - uses: actions/upload-artifact@v4
+        with: { name: linux-cuda, path: "*.tar.gz" }
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release
+      - name: Package
+        shell: bash
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          mkdir stage
+          cp target/release/swarmqminer.exe stage/
+          7z a "swarmqminer-${VER}-windows-x86_64.zip" ./stage/*
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: "*.zip" }
+
+  publish:
+    needs: [linux, linux-cuda, windows]
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: art }
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: art/**/*

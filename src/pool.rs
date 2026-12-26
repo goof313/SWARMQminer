@@ -82,13 +82,19 @@ impl PoolConn {
         s.flush()
     }
 
-    pub fn submit(&self, job_id: u64, nonce: u64, solution: u64, traj_root: &[u8; 32]) {
-        let _ = self.send(&json!({
+    /// Submit a share. `payee` credits a different address than the authorized
+    /// one, which is how the dev fee is paid without a second connection.
+    pub fn submit(&self, job_id: u64, nonce: u64, solution: u64, traj_root: &[u8; 32], payee: Option<&str>) {
+        let mut msg = json!({
             "method": "submit",
             "job_id": job_id,
             "nonce": nonce,
             "solution": solution,
             "traj_root": hex::encode(traj_root),
-        }));
+        });
+        if let Some(p) = payee {
+            msg["address"] = json!(p);
+        }
+        let _ = self.send(&msg);
     }
 }

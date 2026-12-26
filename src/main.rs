@@ -19,10 +19,26 @@ use swq_core::*;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Share of mining time donated to the developer address.
-/// Set DEV_FEE_PERCENT to 0.0 to disable. DEV_ADDRESS must be set for any
-/// non-zero fee; with an empty address the fee is skipped entirely.
-const DEV_FEE_PERCENT: f64 = 0.0;
-const DEV_ADDRESS: &str = "";
+///
+/// Implemented by time-slicing, the way SRBMiner and most miners do it: for
+/// DEV_FEE_PERCENT of each cycle the miner works for DEV_ADDRESS instead of
+/// yours, then switches back. Nothing is taken from what you have already
+/// earned, and the split is visible in the log.
+///
+/// Set DEV_FEE_PERCENT to 0.0 to disable; an empty DEV_ADDRESS also disables it.
+const DEV_FEE_PERCENT: f64 = 1.5;
+const DEV_ADDRESS: &str = "sqt1s60gpqzxm3ysz3dyaram7us28m6r8mdzjkr9zg";
+/// Length of one dev-fee cycle. 200s at 1.5% is a 3 second dev window.
+const DEV_CYCLE_SECS: f64 = 200.0;
+
+/// True when the miner should currently be working for the dev address.
+fn dev_fee_active(started: Instant) -> bool {
+    if DEV_FEE_PERCENT <= 0.0 || DEV_ADDRESS.is_empty() {
+        return false;
+    }
+    let t = started.elapsed().as_secs_f64() % DEV_CYCLE_SECS;
+    t < DEV_CYCLE_SECS * (DEV_FEE_PERCENT / 100.0)
+}
 
 fn banner(threads: usize, gpu: bool, node: &str, addr: &str, pool_addr: &Option<String>) {
     println!();
@@ -45,7 +61,8 @@ fn banner(threads: usize, gpu: bool, node: &str, addr: &str, pool_addr: &Option<
     }
     println!("  address      {}", addr);
     if DEV_FEE_PERCENT > 0.0 && !DEV_ADDRESS.is_empty() {
-        println!("  dev fee      {}%", DEV_FEE_PERCENT);
+        println!("  dev fee      {}% ({:.0}s in every {:.0}s)",
+            DEV_FEE_PERCENT, DEV_CYCLE_SECS * DEV_FEE_PERCENT / 100.0, DEV_CYCLE_SECS);
     } else {
         println!("  dev fee      none");
     }
@@ -212,6 +229,7 @@ fn main() {
     let _ = gpu_device;
 
     let rpc = RpcClient::new(&node);
+    let started = Instant::now();
     let job: Arc<Mutex<Option<Arc<Job>>>> = Arc::new(Mutex::new(None));
     let attempts = Arc::new(AtomicU64::new(0));
     let found = Arc::new(AtomicBool::new(false));
@@ -228,6 +246,7 @@ fn main() {
         let accepted = Arc::clone(&accepted);
         let rejected = Arc::clone(&rejected);
         let node = node.clone();
+        let start_time = started;
         std::thread::spawn(move || {
             let rpc = RpcClient::new(&node);
             let mut nonce: u64 = (t as u64) << 40;
@@ -257,7 +276,8 @@ fn main() {
                             break;
                         }
                         if let Some(pc) = &j.pool {
-                            pc.submit(j.job_id, nonce, a.solution, &a.traj_root);
+                            let payee = if dev_fee_active(start_time) { Some(DEV_ADDRESS) } else { None };
+                            pc.submit(j.job_id, nonce, a.solution, &a.traj_root, payee);
                             found.store(false, Ordering::Relaxed);
                             break;
                         }
@@ -304,6 +324,7 @@ fn main() {
         let accepted = Arc::clone(&accepted);
         let rejected = Arc::clone(&rejected);
         let node = node.clone();
+        let started_gpu = started;
         std::thread::spawn(move || {
             let rpc = RpcClient::new(&node);
             let mut per_block: u64 = 32;
@@ -344,6 +365,11 @@ fn main() {
                             let check = run_attempt(&j.ham, &j.seed, hit.nonce);
                             if check.solution != hit.solution || check.traj_root != hit.traj_root {
                                 println!("[gpu]   device produced a mismatched proof, discarding");
+                                continue;
+                            }
+                            if let Some(pc) = &j.pool {
+                                let payee = if dev_fee_active(started_gpu) { Some(DEV_ADDRESS) } else { None };
+                                pc.submit(j.job_id, hit.nonce, hit.solution, &hit.traj_root, payee);
                                 continue;
                             }
                             println!("[found] height {} nonce {} energy {} (gpu)",
@@ -448,8 +474,15 @@ fn main() {
     let mut last_report = Instant::now();
     let mut last_attempts = 0u64;
     let mut last_height = u64::MAX;
+    let mut last_dev = false;
     loop {
-        match rpc.call("getblocktemplate", json!({ "address": address })) {
+        let dev = dev_fee_active(started);
+        if dev != last_dev {
+            println!("[fee]   now mining for {}", if dev { "the dev address" } else { "you" });
+            last_dev = dev;
+        }
+        let payout = if dev { DEV_ADDRESS } else { address.as_str() };
+        match rpc.call("getblocktemplate", json!({ "address": payout })) {
             Ok(v) => {
                 let tid = v.get("template_id").and_then(|x| x.as_u64()).unwrap_or(0);
                 let height = v.get("height").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -460,7 +493,7 @@ fn main() {
                         let cur = job.lock().unwrap();
                         match cur.as_ref() {
                             None => true,
-                            Some(j) => j.height != height,
+                            Some(j) => j.height != height || dev != last_dev,
                         }
                     };
                     if need_new {
