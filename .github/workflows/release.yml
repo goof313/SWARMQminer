@@ -32,6 +32,9 @@ jobs:
 
   linux-cuda:
     # Built on an older base so the binary runs on HiveOS and similar rigs.
+    # Allowed to fail without holding up the CPU packages: the CUDA kernel has
+    # not been run on real hardware yet.
+    continue-on-error: true
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -69,11 +72,12 @@ jobs:
 
   publish:
     needs: [linux, linux-cuda, windows]
+    if: always() && needs.linux.result == 'success' && needs.windows.result == 'success'
     runs-on: ubuntu-latest
     permissions: { contents: write }
     steps:
       - uses: actions/download-artifact@v4
-        with: { path: art }
+        with: { path: art, merge-multiple: true }
       - uses: softprops/action-gh-release@v2
         with:
           files: art/**/*
