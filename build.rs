@@ -6,10 +6,47 @@ fn main() {
 
     let out = std::env::var("OUT_DIR").expect("OUT_DIR");
     let nvcc = std::env::var("NVCC").unwrap_or_else(|_| "nvcc".to_string());
-    // Architectures: CMP 30HX/40HX and RTX 30-series are sm_86; 20-series sm_75;
-    // 40-series sm_89. Building for several keeps one binary working across rigs.
-    let arches = std::env::var("SWQ_CUDA_ARCH")
-        .unwrap_or_else(|_| "75,86,89".to_string());
+    // Architectures: CMP 40HX and RTX 20-series are sm_75; CMP 30HX, RTX
+    // 30-series and the A400 are sm_86; RTX 40-series is sm_89. Building for
+    // several keeps one binary working across rigs.
+    let requested = std::env::var("SWQ_CUDA_ARCH").unwrap_or_else(|_| "75,86,89".to_string());
+
+    // Older toolkits reject newer architectures outright, so drop any this nvcc
+    // cannot build rather than failing the whole build. Ubuntu 22.04 ships CUDA
+    // 11.5, which has no sm_89, and HiveOS images are often older still.
+    let (major, minor) = nvcc_version(&nvcc).unwrap_or((99, 99));
+    let supported = |a: u32| -> bool {
+        let need = match a {
+            90.. => (12, 0),
+            89 => (11, 8),
+            86..=88 => (11, 1),
+            80..=85 => (11, 0),
+            _ => (10, 0),
+        };
+        (major, minor) >= need
+    };
+
+    let mut arches: Vec<u32> = Vec::new();
+    for a in requested.split(',') {
+        let Ok(n) = a.trim().parse::<u32>() else { continue };
+        if supported(n) {
+            arches.push(n);
+        } else {
+            println!(
+                "cargo:warning=skipping sm_{n}: CUDA {major}.{minor} does not support it"
+            );
+        }
+    }
+    if arches.is_empty() {
+        panic!(
+            "CUDA {major}.{minor} supports none of the requested architectures ({requested}).\n\
+             Install a newer toolkit, or set SWQ_CUDA_ARCH to one it supports, such as 75,86."
+        );
+    }
+    println!(
+        "cargo:warning=building CUDA kernel for sm_{} with CUDA {major}.{minor}",
+        arches.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", sm_")
+    );
 
     let mut cmd = std::process::Command::new(&nvcc);
     cmd.arg("-O3")
@@ -20,11 +57,7 @@ fn main() {
         .arg("cuda/swarmq.cu")
         .arg("-o")
         .arg(format!("{}/swarmq.o", out));
-    for a in arches.split(',') {
-        let a = a.trim();
-        if a.is_empty() {
-            continue;
-        }
+    for a in &arches {
         cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
     }
 
@@ -55,4 +88,17 @@ fn main() {
     }
     println!("cargo:rustc-link-lib=dylib=cudart");
     println!("cargo:rustc-link-lib=dylib=stdc++");
+}
+
+/// The CUDA toolkit version `nvcc` reports, as (major, minor).
+fn nvcc_version(nvcc: &str) -> Option<(u32, u32)> {
+    let out = std::process::Command::new(nvcc).arg("--version").output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    // The line reads: "Cuda compilation tools, release 11.5, V11.5.119"
+    let after = text.split("release ").nth(1)?;
+    let ver: String = after.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let mut parts = ver.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().unwrap_or(0);
+    Some((major, minor))
 }

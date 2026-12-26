@@ -39,9 +39,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install CUDA toolkit
+        # Ubuntu's own package is CUDA 11.5, which has no sm_89. Take the
+        # compiler from NVIDIA's repository instead so 40-series cards are
+        # covered; the build falls back to whatever architectures the installed
+        # nvcc supports, so an older toolkit still produces a usable package.
         run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
-          sudo apt-get install -y nvidia-cuda-toolkit
+          sudo apt-get install -y cuda-nvcc-12-4 cuda-cudart-dev-12-4
+          echo "/usr/local/cuda-12.4/bin" >> "$GITHUB_PATH"
       - name: Build with CUDA
         run: SWQ_CUDA_ARCH=75,86,89 cargo build --release --features cuda
       - name: Package
