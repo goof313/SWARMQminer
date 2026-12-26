@@ -34,6 +34,8 @@ swarmqminer --pool pool.host:19790 --address sqt1yourAddress --gpu
 |---|---|
 | `--threads N` | CPU worker threads. Defaults to every core, or 0 when `--gpu` is set. |
 | `--gpu` / `--device N` | Use CUDA, optionally choosing the device. |
+| `--disable-cpu` | Run on the GPU only, leaving the processor free for the node. |
+| `--disable-gpu` | Run on the CPU only, even in a CUDA build. Wins over `--gpu`. |
 | `--selftest` | Check this build against the reference and exit. |
 
 ## HiveOS

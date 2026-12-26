@@ -206,23 +206,42 @@ struct SwarmShared {
     long long gm[N_SPINS];
     int gp2[N_SPINS];
     long long step_energy[NANOS];
+    long long ereduce[N_SPINS];
     unsigned long long best_config;
     long long best_energy;
     long long step_best_energy;
     unsigned long long step_best_config;
 };
 
-__device__ __forceinline__ long long ising_energy(SwarmShared *sh, unsigned long long cfg) {
-    // Computed by a single thread; cheap relative to the training itself.
-    long long e = 0;
-    int s[N_SPINS];
-    for (int i = 0; i < N_SPINS; i++) s[i] = ((cfg >> i) & 1ULL) ? 1 : -1;
-    for (int a = 0; a < N_SPINS; a++) {
-        int sa = s[a];
-        for (int b = a + 1; b < N_SPINS; b++) e -= (long long)sh->j[a][b] * sa * s[b];
-        e -= (long long)sh->h[a] * sa;
+/// Energy of a hard configuration, computed across the block.
+///
+/// Thread `tid` owns spin `tid` and sums its row over j > tid, so every term of
+/// sum_{i<j} is counted exactly once. Integer addition is associative, so the
+/// result is bit-identical to the reference's serial order whatever order the
+/// reduction runs in. Every thread returns the same total.
+__device__ __forceinline__ long long ising_energy_parallel(
+    SwarmShared *sh, unsigned long long cfg, long long *scratch)
+{
+    const int tid = threadIdx.x;
+    long long part = 0;
+    if (tid < N_SPINS) {
+        const int sa = ((cfg >> tid) & 1ULL) ? 1 : -1;
+        long long acc = 0;
+        for (int b = tid + 1; b < N_SPINS; b++) {
+            const int sb = ((cfg >> b) & 1ULL) ? 1 : -1;
+            acc += (long long)sh->j[tid][b] * sa * sb;
+        }
+        acc += (long long)sh->h[tid] * sa;
+        part = -acc;
     }
-    return e;
+    scratch[tid] = part;
+    __syncthreads();
+    // Tree reduction over the 64 lanes.
+    for (int stride = N_SPINS / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) scratch[tid] += scratch[tid + stride];
+        __syncthreads();
+    }
+    return scratch[0];
 }
 
 // ---------------------------------------------------------------------------
@@ -323,18 +342,25 @@ extern "C" __global__ void swq_mine(
                 }
                 __syncthreads();
 
-                // Hard configuration and its true energy.
+                // Hard configuration and its true energy, computed in parallel.
+                __shared__ unsigned long long s_cfg;
                 if (tid == 0) {
                     unsigned long long cfg = 0ULL;
                     for (int i2 = 0; i2 < N_SPINS; i2++)
                         if (sh->m[i2] >= 0) cfg |= (1ULL << i2);
-                    long long e = ising_energy(sh, cfg);
+                    s_cfg = cfg;
+                }
+                __syncthreads();
+                const unsigned long long cfg = s_cfg;
+                const long long e = ising_energy_parallel(sh, cfg, sh->ereduce);
+                if (tid == 0) {
                     sh->step_energy[n] = e;
                     if (e < sh->step_best_energy) {
                         sh->step_best_energy = e;
                         sh->step_best_config = cfg;
                     }
                 }
+                __syncthreads();
 
                 // Mean-field gradient with respect to each magnetisation.
                 if (tid < N_SPINS) {

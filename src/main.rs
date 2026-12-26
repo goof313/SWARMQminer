@@ -53,7 +53,11 @@ fn banner(threads: usize, gpu: bool, node: &str, addr: &str, pool_addr: &Option<
     println!("  swarm        {} nanos x {} steps, {} spins, Q{} fixed point",
         NANOS, STEPS, N_SPINS, Q);
     println!("  energy gate  {}", ENERGY_GATE);
-    println!("  device       {}", if gpu { "CUDA GPU" } else { "CPU" });
+    println!("  device       {}", match (gpu, threads > 0) {
+        (true, true) => "CUDA GPU and CPU",
+        (true, false) => "CUDA GPU",
+        _ => "CPU",
+    });
     println!("  threads      {}", threads);
     match &pool_addr {
         Some(p) => println!("  pool         {}", p),
@@ -150,7 +154,12 @@ fn selftest() -> bool {
     #[cfg(feature = "cuda")]
     {
         println!();
-        ok &= gpu::selftest_gpu(&ham, &seed);
+        // A CUDA build on a machine with no usable device should still report
+        // the CPU results honestly rather than failing outright.
+        match gpu::init(0) {
+            Ok(_) => ok &= gpu::selftest_gpu(&ham, &seed),
+            Err(e) => println!("  GPU comparison skipped: {}", e),
+        }
     }
 
     println!();
@@ -165,6 +174,8 @@ fn main() {
     let mut threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1);
     let mut use_gpu = false;
     let mut threads_explicit = false;
+    let mut disable_cpu = false;
+    let mut disable_gpu = false;
     let mut pool_addr: Option<String> = None;
     let mut gpu_device = 0i32;
 
@@ -176,12 +187,18 @@ fn main() {
             "--threads" | "-t" => { i += 1; threads = args[i].parse().unwrap_or(threads); threads_explicit = true; }
             "--pool" => { i += 1; pool_addr = Some(args[i].replace("stratum+tcp://", "").trim_end_matches('/').to_string()); }
             "--gpu" => { use_gpu = true; }
+            "--disable-cpu" => { disable_cpu = true; }
+            "--disable-gpu" => { disable_gpu = true; }
             "--device" => { i += 1; gpu_device = args[i].parse().unwrap_or(0); }
             "--selftest" => { std::process::exit(if selftest() { 0 } else { 1 }); }
             "--version" | "-v" => { println!("swarmqminer {}", VERSION); return; }
             "--help" | "-h" => {
                 println!("swarmqminer --address sqt1... [--node HOST:PORT | --pool HOST:PORT]");
-                println!("            [--threads N] [--gpu] [--device N] [--selftest]");
+                println!("            [--threads N] [--gpu] [--device N]");
+                println!("            [--disable-cpu] [--disable-gpu] [--selftest]");
+                println!();
+                println!("  --disable-cpu   run on the GPU only, leaving the processor free");
+                println!("  --disable-gpu   run on the CPU only, even in a CUDA build");
                 return;
             }
             other => { eprintln!("unknown argument: {}", other); return; }
@@ -195,7 +212,32 @@ fn main() {
         std::process::exit(1);
     }
 
-    banner(if use_gpu && !threads_explicit { 0 } else { threads }, use_gpu, &node, &address, &pool_addr);
+    // Resolve what actually runs. --disable-gpu wins over --gpu, so a rig can be
+    // switched to CPU-only without editing the rest of the command line.
+    if disable_gpu {
+        use_gpu = false;
+    }
+    let cpu_threads = if disable_cpu {
+        0
+    } else if use_gpu && !threads_explicit {
+        // A CUDA build leaves the processor alone unless asked for both.
+        0
+    } else {
+        threads
+    };
+    if cpu_threads == 0 && !use_gpu {
+        eprintln!("error: nothing left to mine with.");
+        if disable_cpu && disable_gpu {
+            eprintln!("--disable-cpu and --disable-gpu together leave no device.");
+        } else if disable_cpu {
+            eprintln!("--disable-cpu needs --gpu, in a build made with --features cuda.");
+        } else {
+            eprintln!("give --threads N, or --gpu in a build made with --features cuda.");
+        }
+        std::process::exit(1);
+    }
+
+    banner(cpu_threads, use_gpu, &node, &address, &pool_addr);
 
     #[cfg(feature = "cuda")]
     if use_gpu {
@@ -236,9 +278,6 @@ fn main() {
     let accepted = Arc::new(AtomicU64::new(0));
     let rejected = Arc::new(AtomicU64::new(0));
 
-    // CPU worker threads. With --gpu and no explicit --threads, the CPU stays
-    // free for the node and the device does the work.
-    let cpu_threads = if use_gpu && !threads_explicit { 0 } else { threads };
     for t in 0..cpu_threads {
         let job = Arc::clone(&job);
         let attempts = Arc::clone(&attempts);
