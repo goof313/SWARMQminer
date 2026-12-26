@@ -34,12 +34,28 @@ fi
 
 echo "[2/4] fetching source"
 mkdir -p "$PREFIX"
-if [ -d "$PREFIX/src/.git" ]; then
-  git -C "$PREFIX/src" fetch --depth 1 origin "$BRANCH"
-  git -C "$PREFIX/src" reset --hard "origin/$BRANCH"
+if command -v git >/dev/null 2>&1; then
+  if [ -d "$PREFIX/src/.git" ]; then
+    git -C "$PREFIX/src" fetch --depth 1 origin "$BRANCH"
+    git -C "$PREFIX/src" reset --hard "origin/$BRANCH"
+  else
+    rm -rf "$PREFIX/src"
+    git clone --depth 1 -b "$BRANCH" "$REPO" "$PREFIX/src"
+  fi
 else
-  rm -rf "$PREFIX/src"
-  git clone --depth 1 -b "$BRANCH" "$REPO" "$PREFIX/src"
+  # Mining images often ship without git. A source tarball needs nothing but
+  # the downloader that fetched this script.
+  echo "      no git: fetching the source tarball instead"
+  rm -rf "$PREFIX/src" "$PREFIX/.src-tmp"
+  mkdir -p "$PREFIX/.src-tmp"
+  if command -v curl >/dev/null 2>&1; then
+    curl -sL "$REPO/archive/refs/heads/$BRANCH.tar.gz" -o "$PREFIX/.src-tmp/src.tar.gz"
+  else
+    wget -qO "$PREFIX/.src-tmp/src.tar.gz" "$REPO/archive/refs/heads/$BRANCH.tar.gz"
+  fi
+  tar -xzf "$PREFIX/.src-tmp/src.tar.gz" -C "$PREFIX/.src-tmp"
+  mv "$PREFIX/.src-tmp"/*-"$BRANCH" "$PREFIX/src"
+  rm -rf "$PREFIX/.src-tmp"
 fi
 
 echo "[3/4] building"
