@@ -25,11 +25,26 @@ else
 fi
 
 FEATURES=""
-if [ "$SWQ_CUDA" = "1" ] || { [ "$SWQ_CUDA" = "auto" ] && command -v nvcc >/dev/null 2>&1; }; then
-  echo "      CUDA toolkit found: building with GPU support"
+HAVE_NVCC=0
+command -v nvcc >/dev/null 2>&1 && HAVE_NVCC=1
+# Mining images often carry the driver and runtime but no compiler.
+if [ "$HAVE_NVCC" = "0" ]; then
+  for c in /usr/local/cuda*/bin/nvcc; do
+    [ -x "$c" ] && { PATH="$PATH:$(dirname "$c")"; export PATH; HAVE_NVCC=1; break; }
+  done
+fi
+
+if [ "$HAVE_NVCC" = "1" ] && [ "$SWQ_CUDA" != "0" ]; then
+  echo "      nvcc found ($(nvcc --version | sed -n 's/.*release \([0-9.]*\).*/\1/p')): building with GPU support"
   FEATURES="--features cuda"
+elif [ "$SWQ_CUDA" = "1" ]; then
+  echo "ERROR: SWQ_CUDA=1 was asked for but nvcc is not installed."
+  echo "HiveOS and similar images ship the driver and runtime without the compiler."
+  echo "Either install the CUDA toolkit, or take a -gpu- package from:"
+  echo "  https://github.com/goof313/SWARMQminer/releases"
+  exit 1
 else
-  echo "      no CUDA toolkit: building CPU only (set SWQ_CUDA=1 to force)"
+  echo "      no nvcc: building CPU only"
 fi
 
 echo "[2/4] fetching source"

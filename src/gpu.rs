@@ -137,23 +137,24 @@ pub fn selftest_gpu(ham: &Hamiltonian, seed: &[u8; 32]) -> bool {
     let mut all_ok = true;
     let mut checked = 0;
 
-    // The same nonce twice first: if the device disagrees with itself, the
-    // fault is a race rather than arithmetic, and that changes what to look at.
-    let mut first: Option<(u64, u64, [u8; 32])> = None;
+    // The same nonce twice, on one block, so the winner is always that nonce.
+    // If the device disagrees with itself the fault is timing, not arithmetic.
+    let keep = get_blocks();
+    set_blocks(1);
+    let mut seen: Option<(u64, [u8; 32])> = None;
     for _ in 0..2 {
         if let Ok((Some(h), _)) = search(ham, seed, 4242, 1, &wide_open) {
-            match first {
-                None => first = Some((h.nonce, h.solution, h.traj_root)),
-                Some((n0, s0, t0)) => {
-                    if n0 == h.nonce {
-                        let same = s0 == h.solution && t0 == h.traj_root;
-                        println!("  same nonce twice on the device: {}",
-                            if same { "consistent" } else { "INCONSISTENT (a race, not arithmetic)" });
-                    }
+            match seen {
+                None => seen = Some((h.solution, h.traj_root)),
+                Some((s0, t0)) => {
+                    let same = s0 == h.solution && t0 == h.traj_root;
+                    println!("  same nonce twice on the device: {}",
+                        if same { "consistent" } else { "INCONSISTENT (timing, not arithmetic)" });
                 }
             }
         }
     }
+    set_blocks(keep);
 
     for round in 0..4u64 {
         let start = 1_000 + round * 97;
