@@ -9,7 +9,8 @@ fn main() {
     // Architectures: CMP 40HX and RTX 20-series are sm_75; CMP 30HX, RTX
     // 30-series and the A400 are sm_86; RTX 40-series is sm_89. Building for
     // several keeps one binary working across rigs.
-    let requested = std::env::var("SWQ_CUDA_ARCH").unwrap_or_else(|_| "75,86,89".to_string());
+    // Blackwell needs CUDA 12.8 at least, and CUDA 13 for full support.
+    let requested = std::env::var("SWQ_CUDA_ARCH").unwrap_or_else(|_| "75,86,89,100,120".to_string());
 
     // Older toolkits reject newer architectures outright, so drop any this nvcc
     // cannot build rather than failing the whole build. Ubuntu 22.04 ships CUDA
@@ -22,7 +23,9 @@ fn main() {
             return false;
         }
         let need = match a {
-            90.. => (12, 0),
+            120.. => (12, 8),   // Blackwell, consumer
+            100..=119 => (12, 8), // Blackwell, datacentre
+            90..=99 => (12, 0),
             89 => (11, 8),
             86..=88 => (11, 1),
             80..=85 => (11, 0),

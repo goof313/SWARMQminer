@@ -71,7 +71,8 @@ __device__ __forceinline__ short rng_weight(uint64_t *state) {
 }
 
 __device__ __forceinline__ uint64_t rotl64(uint64_t x, int n) {
-    return (x << n) | (x >> (64 - n));
+    // A shift of 64 is undefined, so n == 0 has to be handled on its own.
+    return n == 0 ? x : ((x << n) | (x >> (64 - n)));
 }
 
 __device__ __forceinline__ uint64_t attempt_seed_u64(const uint64_t seed[4], uint64_t nonce) {
@@ -278,8 +279,15 @@ extern "C" __global__ void swq_mine(
 
     const uint64_t base = start_nonce + (uint64_t)blockIdx.x * nonces_per_block;
 
+    __shared__ int s_stop;
     for (uint64_t k = 0; k < nonces_per_block; k++) {
-        if (*(volatile unsigned int *)g_found) return;
+        // One thread reads the flag and broadcasts it. Reading it per-thread
+        // lets warps disagree while another block is setting it, which would
+        // retire part of the block and leave the rest at __syncthreads() with
+        // undefined results.
+        if (tid == 0) s_stop = *(volatile unsigned int *)g_found ? 1 : 0;
+        __syncthreads();
+        if (s_stop) break;
         const uint64_t nonce = base + k;
         const uint64_t aseed = attempt_seed_u64(seed, nonce);
 
