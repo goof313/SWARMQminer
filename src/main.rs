@@ -59,6 +59,11 @@ fn banner(threads: usize, gpu: bool, node: &str, addr: &str, pool_addr: &Option<
         _ => "CPU",
     });
     println!("  threads      {}", threads);
+    if threads > 0 {
+        println!("  cpu          {} in use, detected: {}",
+            swq_core::simd::backend().name(),
+            swq_core::simd::available().join(", "));
+    }
     match &pool_addr {
         Some(p) => println!("  pool         {}", p),
         None => println!("  node         {}", node),
@@ -176,6 +181,7 @@ fn main() {
     let mut threads_explicit = false;
     let mut disable_cpu = false;
     let mut disable_gpu = false;
+    let mut autotune = true;
     let mut pool_addr: Option<String> = None;
     let mut gpu_device = 0i32;
 
@@ -189,16 +195,18 @@ fn main() {
             "--gpu" => { use_gpu = true; }
             "--disable-cpu" => { disable_cpu = true; }
             "--disable-gpu" => { disable_gpu = true; }
+            "--no-autotune" => { autotune = false; }
             "--device" => { i += 1; gpu_device = args[i].parse().unwrap_or(0); }
             "--selftest" => { std::process::exit(if selftest() { 0 } else { 1 }); }
             "--version" | "-v" => { println!("swarmqminer {}", VERSION); return; }
             "--help" | "-h" => {
                 println!("swarmqminer --address sqt1... [--node HOST:PORT | --pool HOST:PORT]");
                 println!("            [--threads N] [--gpu] [--device N]");
-                println!("            [--disable-cpu] [--disable-gpu] [--selftest]");
+                println!("            [--disable-cpu] [--disable-gpu] [--no-autotune] [--selftest]");
                 println!();
                 println!("  --disable-cpu   run on the GPU only, leaving the processor free");
                 println!("  --disable-gpu   run on the CPU only, even in a CUDA build");
+                println!("  --no-autotune   skip the GPU launch-width sweep at startup");
                 return;
             }
             other => { eprintln!("unknown argument: {}", other); return; }
@@ -243,8 +251,12 @@ fn main() {
     if use_gpu {
         match gpu::init(gpu_device) {
             Ok(blocks) => {
-                println!("  gpu          {} ({} swarms in flight)",
-                    gpu::device_name(gpu_device), blocks);
+                println!("  gpu          {}", gpu::device_name(gpu_device));
+                if let Some(d) = gpu::device_info(gpu_device) {
+                    println!("               {} SMs, sm {} MHz, memory {} MHz, compute {}.{}",
+                        d.sms, d.sm_mhz, d.mem_mhz, d.capability.0, d.capability.1);
+                }
+                println!("               {} swarms in flight before tuning", blocks);
                 // A GPU that does not reproduce the reference would have every
                 // block it finds rejected, so refuse to mine on it at all.
                 let probe_seed = [7u8; 32];
@@ -254,6 +266,15 @@ fn main() {
                     eprintln!("GPU output does not match the reference implementation.");
                     eprintln!("Refusing to mine: every block found would be rejected.");
                     std::process::exit(1);
+                }
+                if autotune {
+                    let probe_seed = [11u8; 32];
+                    let probe_ham = Hamiltonian::from_seed(&probe_seed);
+                    let t = gpu::autotune(&probe_ham, &probe_seed, false);
+                    if t.attempts_per_sec > 0.0 {
+                        println!("  tuned to     {} swarms, {:.0} attempts/s",
+                            t.blocks, t.attempts_per_sec);
+                    }
                 }
                 println!();
             }
@@ -366,7 +387,7 @@ fn main() {
         let started_gpu = started;
         std::thread::spawn(move || {
             let rpc = RpcClient::new(&node);
-            let mut per_block: u64 = 32;
+            let mut per_block: u64 = { let t = gpu::tuned_per_block(); if t > 0 { t } else { 32 } };
             let mut nonce_cursor: u64 = 0x4000_0000_0000;
             let mut current_id = 0u64;
             loop {

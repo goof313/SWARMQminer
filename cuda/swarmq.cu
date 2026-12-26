@@ -494,30 +494,6 @@ extern "C" __global__ void swq_mine(
     }
 }
 
-// Debug kernel: run exactly one nonce and return its result, for the self-test
-// that compares GPU output against the CPU reference.
-extern "C" __global__ void swq_probe(
-    const signed char *g_j, const signed char *g_h, const uint64_t *g_seed,
-    uint64_t nonce, uint64_t *out_solution, long long *out_energy, uint8_t *out_traj)
-{
-    uint8_t all_ff[32];
-    for (int i = 0; i < 32; i++) all_ff[i] = 0xFF;
-    __shared__ unsigned int found;
-    __shared__ uint64_t n_out, s_out;
-    __shared__ uint8_t t_out[32];
-    if (threadIdx.x == 0) found = 0;
-    __syncthreads();
-    // Reuse the mining kernel body by calling it with a wide-open target is not
-    // possible from device code, so the host runs swq_mine with target 0xFF.. and
-    // a single nonce instead. This kernel only reports shared-memory sizing.
-    if (threadIdx.x == 0) {
-        *out_solution = 0; *out_energy = 0;
-        for (int i = 0; i < 32; i++) out_traj[i] = 0;
-    }
-    (void)g_j; (void)g_h; (void)g_seed; (void)nonce;
-    (void)all_ff; (void)n_out; (void)s_out; (void)t_out;
-}
-
 // ---------------------------------------------------------------------------
 // Host-side C ABI
 // ---------------------------------------------------------------------------
@@ -633,3 +609,25 @@ extern "C" void swq_cuda_device_name(int device, char *buf, int buflen) {
         snprintf(buf, buflen, "unknown");
     }
 }
+
+/// Device facts the miner reports and tunes against.
+extern "C" int swq_cuda_device_info(int device, int *sm_count, int *sm_clock_khz,
+                                    int *mem_clock_khz, int *shared_per_sm,
+                                    int *major, int *minor) {
+    cudaDeviceProp p;
+    if (cudaGetDeviceProperties(&p, device) != cudaSuccess) return -1;
+    if (sm_count) *sm_count = p.multiProcessorCount;
+    if (sm_clock_khz) *sm_clock_khz = p.clockRate;
+    if (mem_clock_khz) *mem_clock_khz = p.memoryClockRate;
+    if (shared_per_sm) *shared_per_sm = (int)p.sharedMemPerMultiprocessor;
+    if (major) *major = p.major;
+    if (minor) *minor = p.minor;
+    return 0;
+}
+
+/// Override the launch width chosen at init, so the host can tune it.
+extern "C" void swq_cuda_set_blocks(int blocks) {
+    if (blocks > 0) g_ctx.blocks = blocks;
+}
+
+extern "C" int swq_cuda_get_blocks() { return g_ctx.blocks; }

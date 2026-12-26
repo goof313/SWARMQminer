@@ -35,6 +35,7 @@ swarmqminer --pool pool.host:19790 --address sqt1yourAddress --gpu
 | `--threads N` | CPU worker threads. Defaults to every core, or 0 when `--gpu` is set. |
 | `--gpu` / `--device N` | Use CUDA, optionally choosing the device. |
 | `--disable-cpu` | Run on the GPU only, leaving the processor free for the node. |
+| `--no-autotune` | Skip the GPU launch-width sweep at startup. |
 | `--disable-gpu` | Run on the CPU only, even in a CUDA build. Wins over `--gpu`. |
 | `--selftest` | Check this build against the reference and exit. |
 
@@ -48,6 +49,37 @@ cargo build --release --features cuda
 Install the resulting tarball as a custom miner. In the flight sheet, put the
 pool as the URL and your `sqt1…` address as the wallet. Add `--node` to the
 extra arguments to mine solo instead.
+
+## Downloads
+
+Releases ship **separate CPU and GPU builds**, labelled in the filename:
+
+| Package | What it is |
+|---|---|
+| `…-cpu-linux-x86_64.tar.gz` | CPU only, statically linked, no glibc requirement. |
+| `…-cpu-windows-x86_64.zip` | CPU only, Windows. |
+| `…-cpu-hiveos.tar.gz` | CPU only, HiveOS custom miner. |
+| `…-gpu-linux-x86_64.tar.gz` | CUDA. Needs glibc 2.34+ and the NVIDIA driver. |
+| `…-gpu-hiveos.tar.gz` | CUDA, HiveOS layout. Check your image's glibc first. |
+
+The CPU builds are static on purpose, so they run on any distribution. A CUDA
+build cannot be static — it links the driver's runtime — so if your rig's glibc
+is older than the build host's, build on the rig instead.
+
+## Picking a device
+
+The CPU path detects AVX2 and AVX-512 at runtime and uses the widest one the
+processor has; the banner prints what it found and what it chose. One binary
+therefore runs everywhere rather than needing a build per instruction set. The
+gain is modest on this workload, around 6% for AVX-512, because the trainer is
+a dependency chain over small matrices rather than a throughput-bound kernel.
+`SWQ_SIMD=scalar|avx2` forces a path so you can measure it on your own hardware.
+
+On the GPU, occupancy is limited by shared memory rather than registers, so the
+best number of concurrent swarms is not something that can be read off the
+card's name. The miner sweeps launch widths against an unreachable target at
+startup, prints the rate for each, and keeps the fastest. It also reports the
+core and memory clocks it sees. `--no-autotune` skips the sweep.
 
 ## Determinism
 

@@ -25,8 +25,8 @@ jobs:
           cp target/x86_64-unknown-linux-musl/release/swarmqminer stage/swarmqminer/
           cp hiveos/h-*.sh hiveos/h-manifest.conf stage/swarmqminer/
           chmod +x stage/swarmqminer/*
-          tar -czf "swarmqminer-${VER}-hiveos.tar.gz" -C stage swarmqminer
-          tar -czf "swarmqminer-${VER}-linux-x86_64.tar.gz" -C stage/swarmqminer swarmqminer
+          tar -czf "swarmqminer-${VER}-cpu-hiveos.tar.gz" -C stage swarmqminer
+          tar -czf "swarmqminer-${VER}-cpu-linux-x86_64.tar.gz" -C stage/swarmqminer swarmqminer
       - uses: actions/upload-artifact@v4
         with: { name: linux, path: "*.tar.gz" }
 
@@ -59,7 +59,8 @@ jobs:
           cp target/release/swarmqminer stage/swarmqminer/
           cp hiveos/h-*.sh hiveos/h-manifest.conf stage/swarmqminer/
           chmod +x stage/swarmqminer/*
-          tar -czf "swarmqminer-${VER}-hiveos-cuda.tar.gz" -C stage swarmqminer
+          tar -czf "swarmqminer-${VER}-gpu-hiveos.tar.gz" -C stage swarmqminer
+          tar -czf "swarmqminer-${VER}-gpu-linux-x86_64.tar.gz" -C stage/swarmqminer swarmqminer
       - uses: actions/upload-artifact@v4
         with: { name: linux-cuda, path: "*.tar.gz" }
 
@@ -74,7 +75,7 @@ jobs:
           VER="${GITHUB_REF_NAME#v}"
           mkdir stage
           cp target/release/swarmqminer.exe stage/
-          7z a "swarmqminer-${VER}-windows-x86_64.zip" ./stage/*
+          7z a "swarmqminer-${VER}-cpu-windows-x86_64.zip" ./stage/*
       - uses: actions/upload-artifact@v4
         with: { name: windows, path: "*.zip" }
 

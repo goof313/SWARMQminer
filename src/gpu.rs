@@ -181,3 +181,119 @@ pub fn selftest_gpu(ham: &Hamiltonian, seed: &[u8; 32]) -> bool {
     );
     all_ok
 }
+
+extern "C" {
+    fn swq_cuda_device_info(
+        device: c_int,
+        sm_count: *mut c_int,
+        sm_clock_khz: *mut c_int,
+        mem_clock_khz: *mut c_int,
+        shared_per_sm: *mut c_int,
+        major: *mut c_int,
+        minor: *mut c_int,
+    ) -> c_int;
+    fn swq_cuda_set_blocks(blocks: c_int);
+    fn swq_cuda_get_blocks() -> c_int;
+}
+
+/// What the device reports about itself.
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceInfo {
+    pub sms: i32,
+    pub sm_mhz: i32,
+    pub mem_mhz: i32,
+    pub shared_per_sm: i32,
+    pub capability: (i32, i32),
+}
+
+pub fn device_info(device: i32) -> Option<DeviceInfo> {
+    let (mut sms, mut smc, mut memc, mut shared, mut maj, mut min) = (0, 0, 0, 0, 0, 0);
+    let rc = unsafe {
+        swq_cuda_device_info(device, &mut sms, &mut smc, &mut memc, &mut shared, &mut maj, &mut min)
+    };
+    if rc != 0 {
+        return None;
+    }
+    Some(DeviceInfo {
+        sms,
+        sm_mhz: smc / 1000,
+        mem_mhz: memc / 1000,
+        shared_per_sm: shared,
+        capability: (maj, min),
+    })
+}
+
+pub fn set_blocks(b: i32) {
+    unsafe { swq_cuda_set_blocks(b) }
+}
+
+pub fn get_blocks() -> i32 {
+    unsafe { swq_cuda_get_blocks() }
+}
+
+static TUNED_PER_BLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Nonces per swarm chosen by the tuner, or 0 if it has not run.
+pub fn tuned_per_block() -> u64 {
+    TUNED_PER_BLOCK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A launch configuration and the rate it achieved.
+#[derive(Clone, Copy)]
+pub struct Tuning {
+    pub blocks: i32,
+    pub per_block: u64,
+    pub attempts_per_sec: f64,
+}
+
+/// Find the launch width that mines fastest on this device.
+///
+/// Occupancy here is limited by shared memory, not registers, so the best
+/// number of concurrent swarms is not something that can be computed from the
+/// card's name. Measure it instead: each candidate runs a short timed sweep
+/// against an unreachable target, so nothing exits early and every launch does
+/// the same work.
+pub fn autotune(ham: &Hamiltonian, seed: &[u8; 32], quick: bool) -> Tuning {
+    let info = device_info(0);
+    let sms = info.map(|i| i.sms).unwrap_or(16).max(1);
+    let unreachable = [0u8; 32];
+
+    let multipliers: &[i32] = if quick { &[1, 2, 4] } else { &[1, 2, 3, 4, 6, 8] };
+    let mut best = Tuning { blocks: get_blocks(), per_block: 16, attempts_per_sec: 0.0 };
+    let original = get_blocks();
+
+    println!("  tuning launch width on {} SMs", sms);
+    for mult in multipliers {
+        let blocks = sms * mult;
+        set_blocks(blocks);
+        // Aim each trial at roughly a third of a second of work.
+        let mut per_block: u64 = 4;
+        let mut rate = 0.0f64;
+        for _ in 0..6 {
+            let t0 = std::time::Instant::now();
+            let Ok((_, done)) = search(ham, seed, 1 << 40, per_block, &unreachable) else {
+                break;
+            };
+            let dt = t0.elapsed().as_secs_f64();
+            if dt > 0.0 {
+                rate = done as f64 / dt;
+            }
+            if dt > 0.25 {
+                break;
+            }
+            per_block = (per_block * 2).min(1 << 18);
+        }
+        println!("    {:>5} swarms  {:>10.0} attempts/s", blocks, rate);
+        if rate > best.attempts_per_sec {
+            best = Tuning { blocks, per_block, attempts_per_sec: rate };
+        }
+    }
+
+    if best.attempts_per_sec > 0.0 {
+        set_blocks(best.blocks);
+        TUNED_PER_BLOCK.store(best.per_block, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        set_blocks(original);
+    }
+    best
+}
