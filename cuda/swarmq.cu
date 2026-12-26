@@ -617,11 +617,22 @@ extern "C" int swq_cuda_device_info(int device, int *sm_count, int *sm_clock_khz
     cudaDeviceProp p;
     if (cudaGetDeviceProperties(&p, device) != cudaSuccess) return -1;
     if (sm_count) *sm_count = p.multiProcessorCount;
-    if (sm_clock_khz) *sm_clock_khz = p.clockRate;
-    if (mem_clock_khz) *mem_clock_khz = p.memoryClockRate;
     if (shared_per_sm) *shared_per_sm = (int)p.sharedMemPerMultiprocessor;
     if (major) *major = p.major;
     if (minor) *minor = p.minor;
+    // CUDA 13 removed clockRate and memoryClockRate from cudaDeviceProp. The
+    // attribute queries work on 11, 12 and 13 alike, so use those for both and
+    // report 0 if the driver will not answer.
+    if (sm_clock_khz) {
+        if (cudaDeviceGetAttribute(sm_clock_khz, cudaDevAttrClockRate, device) != cudaSuccess) {
+            *sm_clock_khz = 0;
+        }
+    }
+    if (mem_clock_khz) {
+        if (cudaDeviceGetAttribute(mem_clock_khz, cudaDevAttrMemoryClockRate, device) != cudaSuccess) {
+            *mem_clock_khz = 0;
+        }
+    }
     return 0;
 }
 

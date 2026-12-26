@@ -3,7 +3,7 @@
 # Run from the repository root after: cargo build --release --features cuda
 set -euo pipefail
 
-VER="${VER:-0.1.2}"
+VER="${VER:-0.1.3}"
 OUT="swarmqminer-${VER}-hiveos.tar.gz"
 STAGE="$(mktemp -d)/swarmqminer"
 

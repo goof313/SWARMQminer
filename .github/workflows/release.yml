@@ -87,6 +87,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Set up MSVC
+        # nvcc drives cl.exe as its host compiler and will not look for it
+        # itself, so the Visual Studio environment has to be on PATH first.
+        uses: ilammy/msvc-dev-cmd@v1
       - name: Install CUDA toolkit
         uses: Jimver/cuda-toolkit@v0.2.19
         with:

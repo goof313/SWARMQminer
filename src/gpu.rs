@@ -87,6 +87,7 @@ pub struct GpuHit {
     pub nonce: u64,
     pub solution: u64,
     pub traj_root: [u8; 32],
+    #[allow(dead_code)]
     pub attempts: u64,
 }
 
