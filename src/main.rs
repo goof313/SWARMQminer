@@ -27,7 +27,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 ///
 /// Set DEV_FEE_PERCENT to 0.0 to disable; an empty DEV_ADDRESS also disables it.
 const DEV_FEE_PERCENT: f64 = 1.5;
-const DEV_ADDRESS: &str = "sqt1s60gpqzxm3ysz3dyaram7us28m6r8mdzjkr9zg";
+const DEV_ADDRESS: &str = "sqt1hrts07w95ry8u3q6p308g0vjjqp3umt78j0tcr";
 /// Length of one dev-fee cycle. 200s at 1.5% is a 3 second dev window.
 const DEV_CYCLE_SECS: f64 = 200.0;
 
