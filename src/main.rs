@@ -298,6 +298,8 @@ fn main() {
     let found = Arc::new(AtomicBool::new(false));
     let accepted = Arc::new(AtomicU64::new(0));
     let rejected = Arc::new(AtomicU64::new(0));
+    // Shares that crossed a new block on the wire. Normal, so counted, not printed.
+    let stale = Arc::new(AtomicU64::new(0));
 
     for t in 0..cpu_threads {
         let job = Arc::clone(&job);
@@ -468,6 +470,7 @@ fn main() {
         let found2 = Arc::clone(&found);
         let accepted2 = Arc::clone(&accepted);
         let rejected2 = Arc::clone(&rejected);
+        let stale2 = Arc::clone(&stale);
         let conn_slot: Arc<Mutex<Option<Arc<pool::PoolConn>>>> = Arc::new(Mutex::new(None));
         let slot2 = Arc::clone(&conn_slot);
 
@@ -495,6 +498,8 @@ fn main() {
                     if block {
                         println!("[share] accepted - and it won the block");
                     }
+                } else if reason == "stale job" {
+                    stale2.fetch_add(1, Ordering::Relaxed);
                 } else {
                     rejected2.fetch_add(1, Ordering::Relaxed);
                     println!("[share] rejected: {}", reason);
@@ -520,10 +525,11 @@ fn main() {
             let total = attempts.load(Ordering::Relaxed);
             let delta = total - last_attempts;
             println!(
-                "[stat]  {:.1} attempts/s   shares {} accepted, {} rejected",
+                "[stat]  {:.1} attempts/s   shares {} accepted, {} rejected, {} stale",
                 delta as f64 / last.elapsed().as_secs_f64(),
                 accepted.load(Ordering::Relaxed),
-                rejected.load(Ordering::Relaxed)
+                rejected.load(Ordering::Relaxed),
+                stale.load(Ordering::Relaxed)
             );
             last_attempts = total;
             last = Instant::now();
