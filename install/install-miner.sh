@@ -52,7 +52,7 @@ mkdir -p "$PREFIX"
 if command -v git >/dev/null 2>&1; then
   if [ -d "$PREFIX/src/.git" ]; then
     git -C "$PREFIX/src" fetch --depth 1 origin "$BRANCH"
-    git -C "$PREFIX/src" reset --hard "origin/$BRANCH"
+    git -C "$PREFIX/src" reset --hard FETCH_HEAD
   else
     rm -rf "$PREFIX/src"
     git clone --depth 1 -b "$BRANCH" "$REPO" "$PREFIX/src"
