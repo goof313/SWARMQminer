@@ -105,6 +105,6 @@ the floor is sm_75. Release packages are built with CUDA 13.
 
 ## Dev fee
 
-None. `DEV_FEE_PERCENT` in `src/main.rs` is 0.
+1.5%. For 3 seconds in every 200 the miner works for the developer address instead of yours; the banner prints this at startup. `DEV_FEE_PERCENT` in `src/main.rs` sets it, and 0.0 turns it off.
 
 MIT licensed.
